@@ -129,7 +129,8 @@ over GitHub OIDC, which only `main` can use, with these repository variables:
   `vars.AZURE_SUBSCRIPTION_ID`, `vars.AZURE_RELEASE_KEY_VAULT_NAME`
 
 `secrets.RELEASE_APP_PRIVATE_KEY` is only a transition fallback, used when
-none of the `AZURE_RELEASE_*` variables is set. Run a republish from
+all four Azure variables above are empty (org-level ones count). If only
+some are set, the token step fails instead of falling back. Run a republish from
 Actions → Firmware release on `main`: other refs cannot read the key.
 Checkout uses `persist-credentials: false`. The push passes
 `Basic base64(x-access-token:TOKEN)` via a command-local `http.extraheader`

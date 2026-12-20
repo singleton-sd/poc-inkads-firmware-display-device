@@ -19,7 +19,7 @@ on:
         type: string
     secrets:
       RELEASE_APP_PRIVATE_KEY:
-        description: Transition fallback, used by release-app-token only when no AZURE_RELEASE_* variables are set
+        description: Transition fallback, used by release-app-token only when all four Azure variables are empty
         required: false
 
 permissions:
