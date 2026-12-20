@@ -155,6 +155,11 @@ assert_order "$FIRMWARE" 'Verify release assets' 'actions/release-app-token@v1' 
   'firmware-release.yml mints the App token only after the assets are checked'
 assert_order "$FIRMWARE" 'actions/release-app-token@v1' 'Publish GitHub release' \
   'firmware-release.yml mints the App token immediately before publish'
+publish_tag_count="$(grep -c 'RELEASE_TAG: ${{ inputs.tag || github.ref_name }}' "$FIRMWARE" || true)"
+assert_eq "3" "$publish_tag_count" \
+  'firmware-release.yml build and publish take the tag from the inputs, not from the build job'
+assert_contains "$firmware_yml" '[[ "${BUILT_TAG}" == "${RELEASE_TAG}" ]]' \
+  'firmware-release.yml publish refuses assets built for another tag'
 assert_contains "$firmware_yml" 'Overlay current release scripts' \
   'firmware-release.yml overlays scripts from the workflow revision'
 assert_contains "$firmware_yml" 'mkdir -p scripts' \

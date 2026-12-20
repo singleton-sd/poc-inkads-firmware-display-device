@@ -77,6 +77,8 @@ make_bundle() {
     fi
     if [[ "$mutation" == lightweight ]]; then
       git tag "$tag"
+    elif [[ "$mutation" == tagger ]]; then
+      git -c user.name=someone -c user.email=someone@example.com tag -a "$tag" -m "InkAds firmware $tag"
     else
       git tag -a "$tag" -m "InkAds firmware $tag"
     fi
@@ -90,16 +92,20 @@ make_bundle() {
   )
 }
 
-# run_verify <name> <tag>: runs the step in a fresh checkout of the source.
+# run_verify <name> <tag> [planned-source]: runs the step in a fresh checkout
+# of the source, with origin/main at the source unless OFF_MAIN is set.
 run_verify() {
-  local name="$1" tag="$2"
+  local name="$1" tag="$2" planned="${3:-$SOURCE_SHA}"
   local dir="$WORKDIR/push-$name"
   git clone -q "$BASE" "$dir"
   git -C "$dir" checkout -q "$SOURCE_SHA"
+  if [[ -n "${OFF_MAIN:-}" ]]; then
+    git -C "$dir" remote set-url origin "$WORKDIR/off-main.git"
+  fi
   (
     cd "$dir"
     BUNDLE="$WORKDIR/$name.bundle" NEXT_TAG="$tag" SOURCE_SHA="$SOURCE_SHA" \
-      RELEASE_SHA="$(cat "$WORKDIR/$name.sha")" bash "$VERIFY"
+      PLANNED_SOURCE_SHA="$planned" RELEASE_SHA="$(cat "$WORKDIR/$name.sha")" bash "$VERIFY"
   ) >"$WORKDIR/$name.out" 2>&1
 }
 
@@ -138,6 +144,26 @@ expect_fail message v1.3.0 message 'Unexpected release commit message'
 expect_fail author v1.3.0 author 'not by singleton-release[bot]'
 expect_fail lightweight v1.3.0 lightweight 'is not an annotated tag'
 expect_fail extra-ref v1.3.0 extra-ref 'must hold only refs/tags/v1.3.0'
+expect_fail tagger v1.3.0 tagger 'must be tagged by singleton-release[bot]'
+
+# plan reporting another source than this run's commit is refused.
+make_bundle planned-source v1.3.0 none
+if run_verify planned-source v1.3.0 "$(git -C "$BASE" rev-parse HEAD~1)" \
+  || ! grep -qF 'not this run' "$WORKDIR/planned-source.out"; then
+  echo "expected the verify step to refuse a planned source that is not this run's commit" >&2
+  cat "$WORKDIR/planned-source.out" >&2
+  exit 1
+fi
+
+# A source commit that is not on main is refused.
+git clone -q --bare "$BASE" "$WORKDIR/off-main.git"
+git -C "$WORKDIR/off-main.git" update-ref refs/heads/main "$(git -C "$BASE" rev-parse HEAD~1)"
+make_bundle off-main v1.3.0 none
+if OFF_MAIN=1 run_verify off-main v1.3.0 || ! grep -qF 'is not on main' "$WORKDIR/off-main.out"; then
+  echo "expected the verify step to refuse a source that is not on main" >&2
+  cat "$WORKDIR/off-main.out" >&2
+  exit 1
+fi
 
 # A planned release sha that is not the tagged commit is refused.
 make_bundle wrong-sha v1.3.0 none

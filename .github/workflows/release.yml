@@ -132,9 +132,10 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # The commit this run was started for, never a commit plan reports.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.plan.outputs.source_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -150,7 +151,8 @@ jobs:
         env:
           BUNDLE: ${{ runner.temp }}/release-plan/release.bundle
           NEXT_TAG: ${{ needs.plan.outputs.next_tag }}
-          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+          PLANNED_SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+          SOURCE_SHA: ${{ github.sha }}
           RELEASE_SHA: ${{ needs.plan.outputs.sha }}
         run: |
           set -euo pipefail
@@ -160,7 +162,12 @@ jobs:
           version="${NEXT_TAG#v}"
           [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Planned source is not a commit id."
           [[ "${RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Planned release is not a commit id."
+          [[ "${PLANNED_SOURCE_SHA}" == "${SOURCE_SHA}" ]] || fail "plan released ${PLANNED_SOURCE_SHA}, not this run's commit ${SOURCE_SHA}."
           [[ "$(git rev-parse HEAD)" == "${SOURCE_SHA}" ]] || fail "Checkout is not the planned commit."
+          # Only reviewed code: the commit must already be on main.
+          git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "${SOURCE_SHA}" refs/remotes/origin/main \
+            || fail "${SOURCE_SHA} is not on main."
           ! git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null \
             || fail "Tag ${NEXT_TAG} already exists."
           git bundle verify -q "${BUNDLE}" >/dev/null 2>&1 || fail "release.bundle does not apply on ${SOURCE_SHA}."
@@ -171,13 +178,15 @@ jobs:
           [[ "$(git cat-file -t "${tag}")" == tag ]] || fail "${NEXT_TAG} is not an annotated tag."
           [[ "$(git for-each-ref --format='%(*objecttype) %(contents)' "${tag}")" == "commit InkAds firmware ${NEXT_TAG}" ]] \
             || fail "${NEXT_TAG} must be an annotated tag on a commit with message 'InkAds firmware ${NEXT_TAG}'."
+          bot="singleton-release[bot] <singleton-release[bot]@users.noreply.github.com>"
+          [[ "$(git for-each-ref --format='%(taggername) %(taggeremail)|%(tag)' "${tag}")" == "${bot}|${NEXT_TAG}" ]] \
+            || fail "${NEXT_TAG} must be tagged by singleton-release[bot] under its own name."
           commit="$(git rev-parse "${tag}^{commit}")"
           [[ "${commit}" == "${RELEASE_SHA}" ]] || fail "${NEXT_TAG} points at ${commit}, not the planned ${RELEASE_SHA}."
           [[ "$(git rev-list --parents -n1 "${commit}")" == "${commit} ${SOURCE_SHA}" ]] \
             || fail "The release commit must have the planned commit as its only parent."
           [[ "$(git log -1 --format=%B "${commit}")" == "chore(release): ${NEXT_TAG} [skip ci]" ]] \
             || fail "Unexpected release commit message."
-          bot="singleton-release[bot] <singleton-release[bot]@users.noreply.github.com>"
           [[ "$(git log -1 --format='%an <%ae>|%cn <%ce>' "${commit}")" == "${bot}|${bot}" ]] \
             || fail "The release commit is not by singleton-release[bot]."
           # Exactly the three release files, as regular files, no mode change.

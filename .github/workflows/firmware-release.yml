@@ -147,13 +147,16 @@ jobs:
 
       - name: Verify release assets
         env:
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          # The tag this run was asked for, never one build reports.
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          BUILT_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$*" >&2; exit 1; }
           # Also on the repo-secret fallback: only main publishes.
           [[ "${GITHUB_REF}" == refs/heads/main ]] || fail "Publish only from main (ref is ${GITHUB_REF})."
           [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Tag is not vX.Y.Z: '${RELEASE_TAG}'."
+          [[ "${BUILT_TAG}" == "${RELEASE_TAG}" ]] || fail "build reports ${BUILT_TAG}, not ${RELEASE_TAG}."
           dir="${RUNNER_TEMP}/release-assets"
           [[ -z "$(find "$dir" -mindepth 1 ! -type f)" ]] || fail "Release assets hold a directory, link or special file."
           count=0
@@ -184,7 +187,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           if [[ -z "${GH_TOKEN}" ]]; then
