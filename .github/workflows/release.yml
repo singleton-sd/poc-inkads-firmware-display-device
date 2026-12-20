@@ -1,6 +1,16 @@
 # Compute the next semver from Conventional Commits on main, commit version
 # files plus CHANGELOG, tag vX.Y.Z, and publish firmware in the same run.
 # Push uses the singleton-release GitHub App (ruleset bypass), never GITHUB_TOKEN.
+#
+# Split (singleton-sd/.github#110, #118):
+# plan: untrusted. Repo scripts run here (release_plan.sh, git-cliff,
+#   check-firmware-version.mjs). It makes the release commit and annotated tag
+#   locally and uploads them as a git bundle. contents: read only; no App
+#   token, no id-token, no secrets.
+# push: runs no repo code (no repo scripts, no node). It checks the bundle with
+#   bash, git and jq against the planned commit, mints the App token from Key
+#   Vault over main-only OIDC (singleton-sd/.github actions/release-app-token)
+#   and pushes main and the tag in one atomic push.
 name: Release
 
 on:
@@ -16,31 +26,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  tag:
+  plan:
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')) }}
+    name: plan (untrusted)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       release: ${{ steps.plan.outputs.release }}
       next_tag: ${{ steps.plan.outputs.next_tag }}
-      sha: ${{ steps.stamp.outputs.sha }}
+      source_sha: ${{ steps.commit.outputs.source_sha }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
-      - name: Require singleton-release GitHub App credentials
-        env:
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${RELEASE_APP_ID}" ]]; then
-            echo "error: vars.RELEASE_APP_ID is not set." >&2
-            echo "Configure the singleton-release GitHub App id. Refusing to fall back to GITHUB_TOKEN." >&2
-            exit 1
-          fi
-          if [[ -z "${RELEASE_APP_PRIVATE_KEY}" ]]; then
-            echo "error: secrets.RELEASE_APP_PRIVATE_KEY is not set." >&2
-            echo "Configure the singleton-release GitHub App private key. Refusing to fall back to GITHUB_TOKEN." >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
@@ -83,51 +80,184 @@ jobs:
           RELEASE_TAG: ${{ steps.plan.outputs.next_tag }}
         run: node scripts/check-firmware-version.mjs "$RELEASE_TAG"
 
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      - name: Commit and tag locally
         if: steps.plan.outputs.release == 'true'
+        id: commit
+        env:
+          NEXT_TAG: ${{ steps.plan.outputs.next_tag }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          if git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null; then
+            echo "Tag $NEXT_TAG already exists" >&2
+            exit 1
+          fi
+          git config --local user.name "singleton-release[bot]"
+          git config --local user.email "singleton-release[bot]@users.noreply.github.com"
+          git config --local core.hooksPath /dev/null
+          git add CHANGELOG.md version.json src/config/DeviceConfig.h
+          if [[ -n "$(git status --porcelain --untracked-files=no | grep -v '^M  ' || true)" ]]; then
+            echo "::error::The release changed unexpected files:" >&2
+            git status --porcelain --untracked-files=no >&2
+            exit 1
+          fi
+          # Skip token is only for this version-bump commit. GitHub matches
+          # it anywhere in a HEAD commit subject or body and would skip PR CI.
+          git commit --no-verify -m "chore(release): ${NEXT_TAG} [skip ci]"
+          git tag -a "$NEXT_TAG" -m "InkAds firmware $NEXT_TAG"
+          out="${RUNNER_TEMP}/release-plan"
+          mkdir -p "$out"
+          git bundle create "$out/release.bundle" "refs/tags/${NEXT_TAG}" "^${source_sha}"
+          echo "source_sha=${source_sha}" >>"$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.plan.outputs.release == 'true'
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan/
+          if-no-files-found: error
+          retention-days: 7
+          # 'Re-run all jobs' uploads again under the same name.
+          overwrite: true
+
+  push:
+    # Runs no repo code. The only job here with id-token: write (main-only
+    # Key Vault read of the App key).
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main'
+    name: push (no repo code)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan
+
+      # scripts/test/release-bundle.test.sh runs this step's script against
+      # good and bad bundles. Keep it self-contained (bash, git, jq only).
+      - name: Verify the release bundle
+        env:
+          BUNDLE: ${{ runner.temp }}/release-plan/release.bundle
+          NEXT_TAG: ${{ needs.plan.outputs.next_tag }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          [[ "${NEXT_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || fail "Planned tag is not vX.Y.Z: '${NEXT_TAG}'."
+          version="${NEXT_TAG#v}"
+          [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Planned source is not a commit id."
+          [[ "${RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Planned release is not a commit id."
+          [[ "$(git rev-parse HEAD)" == "${SOURCE_SHA}" ]] || fail "Checkout is not the planned commit."
+          ! git rev-parse -q --verify "refs/tags/${NEXT_TAG}" >/dev/null \
+            || fail "Tag ${NEXT_TAG} already exists."
+          git bundle verify -q "${BUNDLE}" >/dev/null 2>&1 || fail "release.bundle does not apply on ${SOURCE_SHA}."
+          heads="$(git bundle list-heads "${BUNDLE}" | cut -d' ' -f2)"
+          [[ "${heads}" == "refs/tags/${NEXT_TAG}" ]] || fail "release.bundle must hold only refs/tags/${NEXT_TAG}, got: ${heads//$'\n'/, }"
+          git fetch -q --no-tags "${BUNDLE}" "refs/tags/${NEXT_TAG}:refs/tags/${NEXT_TAG}"
+          tag="refs/tags/${NEXT_TAG}"
+          [[ "$(git cat-file -t "${tag}")" == tag ]] || fail "${NEXT_TAG} is not an annotated tag."
+          [[ "$(git for-each-ref --format='%(*objecttype) %(contents)' "${tag}")" == "commit InkAds firmware ${NEXT_TAG}" ]] \
+            || fail "${NEXT_TAG} must be an annotated tag on a commit with message 'InkAds firmware ${NEXT_TAG}'."
+          commit="$(git rev-parse "${tag}^{commit}")"
+          [[ "${commit}" == "${RELEASE_SHA}" ]] || fail "${NEXT_TAG} points at ${commit}, not the planned ${RELEASE_SHA}."
+          [[ "$(git rev-list --parents -n1 "${commit}")" == "${commit} ${SOURCE_SHA}" ]] \
+            || fail "The release commit must have the planned commit as its only parent."
+          [[ "$(git log -1 --format=%B "${commit}")" == "chore(release): ${NEXT_TAG} [skip ci]" ]] \
+            || fail "Unexpected release commit message."
+          bot="singleton-release[bot] <singleton-release[bot]@users.noreply.github.com>"
+          [[ "$(git log -1 --format='%an <%ae>|%cn <%ce>' "${commit}")" == "${bot}|${bot}" ]] \
+            || fail "The release commit is not by singleton-release[bot]."
+          # Exactly the three release files, as regular files, no mode change.
+          files="$(git diff --no-renames --name-status "${SOURCE_SHA}" "${commit}")"
+          want="$(printf 'M\t%s\n' CHANGELOG.md src/config/DeviceConfig.h version.json)"
+          [[ "${files}" == "${want}" ]] || fail "The release commit must change only CHANGELOG.md, src/config/DeviceConfig.h and version.json: ${files//$'\n'/, }"
+          [[ -z "$(git diff --summary "${SOURCE_SHA}" "${commit}")" ]] || fail "The release commit changes a file mode."
+          # One semver step above the last v* tag before the planned commit.
+          last="$(git describe --tags --abbrev=0 --match 'v*' "${SOURCE_SHA}" 2>/dev/null || echo v0.0.0)"
+          [[ "${last}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "Last tag is not vX.Y.Z: '${last}'."
+          ma="${BASH_REMATCH[1]}" mi="${BASH_REMATCH[2]}" pa="${BASH_REMATCH[3]}"
+          case "${version}" in
+            "$((ma + 1)).0.0" | "${ma}.$((mi + 1)).0" | "${ma}.${mi}.$((pa + 1))") ;;
+            *) fail "${NEXT_TAG} is not one major, minor or patch step above ${last}." ;;
+          esac
+          # version.json: only .version changes, to this version.
+          old="$(git show "${SOURCE_SHA}:version.json" | jq -S 'del(.version)')" || fail "version.json on main is not JSON."
+          new="$(git show "${commit}:version.json" | jq -S 'del(.version)')" || fail "Release version.json is not JSON."
+          [[ "${old}" == "${new}" ]] || fail "version.json changes more than .version."
+          [[ "$(git show "${commit}:version.json" | jq -r .version)" == "${version}" ]] \
+            || fail "version.json .version is not ${version}."
+          # DeviceConfig.h: only the INKADS_FIRMWARE_VERSION define, to this version.
+          define='^#define INKADS_FIRMWARE_VERSION "[^"]*"$'
+          header="$(git show "${commit}:src/config/DeviceConfig.h")"
+          [[ "$(grep -cE "${define}" <<<"${header}")" == 1 ]] || fail "DeviceConfig.h must have one INKADS_FIRMWARE_VERSION define."
+          grep -qxF "#define INKADS_FIRMWARE_VERSION \"${version}\"" <<<"${header}" \
+            || fail "DeviceConfig.h INKADS_FIRMWARE_VERSION is not ${version}."
+          cmp -s <(git show "${SOURCE_SHA}:src/config/DeviceConfig.h" | grep -vE "${define}") \
+            <(grep -vE "${define}" <<<"${header}") \
+            || fail "DeviceConfig.h changes more than the INKADS_FIRMWARE_VERSION define."
+          # CHANGELOG.md: git-cliff --prepend only adds lines.
+          added="" deleted=""
+          read -r added deleted _ < <(git diff --numstat "${SOURCE_SHA}" "${commit}" -- CHANGELOG.md) || true
+          [[ "${added}" =~ ^[1-9][0-9]*$ && "${deleted}" == 0 ]] \
+            || fail "CHANGELOG.md must only gain lines (added ${added}, deleted ${deleted})."
+          grep -qE "^## ${NEXT_TAG//./\\.}( |$)" <<<"$(git show "${commit}:CHANGELOG.md")" \
+            || fail "CHANGELOG.md has no ## ${NEXT_TAG} section."
+          echo "Verified ${NEXT_TAG} at ${commit} on ${SOURCE_SHA}."
+
+      - name: Mint singleton-release App token (Key Vault over OIDC)
         id: app-token
+        # Org-owned shared action on the moving v1 tag, like every .github@v1 caller.
+        uses: singleton-sd/.github/actions/release-app-token@v1 # zizmor: ignore[unpinned-uses]
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
+          azure-client-id: ${{ vars.AZURE_RELEASE_CLIENT_ID }}
+          azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          key-vault-name: ${{ vars.AZURE_RELEASE_KEY_VAULT_NAME }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: singleton-sd
           repositories: ${{ github.event.repository.name }}
-          permission-contents: write
 
-      - name: Commit, tag, and push to main
-        if: steps.plan.outputs.release == 'true'
-        id: stamp
+      - name: Push the release commit and tag to main
         env:
           RELEASE_TOKEN: ${{ steps.app-token.outputs.token }}
-          NEXT_TAG: ${{ steps.plan.outputs.next_tag }}
+          NEXT_TAG: ${{ needs.plan.outputs.next_tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
         run: |
           set -euo pipefail
           if [[ -z "${RELEASE_TOKEN}" ]]; then
             echo "error: singleton-release app token is empty. Refusing to fall back to GITHUB_TOKEN." >&2
             exit 1
           fi
-          git config user.name "singleton-release[bot]"
-          git config user.email "singleton-release[bot]@users.noreply.github.com"
-          if git rev-parse "$NEXT_TAG" >/dev/null 2>&1; then
-            echo "Tag $NEXT_TAG already exists" >&2
-            exit 1
-          fi
-          git add CHANGELOG.md version.json src/config/DeviceConfig.h
-          # Skip token is only for this version-bump commit. GitHub matches
-          # it anywhere in a HEAD commit subject or body and would skip PR CI.
-          git commit --no-verify -m "chore(release): ${NEXT_TAG} [skip ci]"
-          git tag -a "$NEXT_TAG" -m "InkAds firmware $NEXT_TAG"
           BASIC="$(printf '%s' "x-access-token:${RELEASE_TOKEN}" | base64 -w0)"
           echo "::add-mask::${BASIC}"
+          # A newer main makes this push non-fast-forward; the queued run releases it.
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${BASIC}" \
-            push --no-verify --atomic origin HEAD:main "refs/tags/${NEXT_TAG}"
-          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+            push --no-verify --atomic origin "${RELEASE_SHA}:refs/heads/main" "refs/tags/${NEXT_TAG}"
 
   publish:
-    needs: tag
-    if: needs.tag.outputs.release == 'true'
+    needs: [plan, push]
+    if: needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/firmware-release.yml
+    # firmware-release.yml's publish job needs id-token: write; its build job
+    # gets contents: read only.
+    permissions:
+      contents: read
+      id-token: write
     with:
-      tag: ${{ needs.tag.outputs.next_tag }}
-      sha: ${{ needs.tag.outputs.sha }}
+      tag: ${{ needs.plan.outputs.next_tag }}
+      sha: ${{ needs.plan.outputs.sha }}
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

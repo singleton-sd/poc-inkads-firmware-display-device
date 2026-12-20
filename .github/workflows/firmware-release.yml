@@ -19,7 +19,8 @@ on:
         type: string
     secrets:
       RELEASE_APP_PRIVATE_KEY:
-        required: true
+        description: Transition fallback, used by release-app-token only when no AZURE_RELEASE_* variables are set
+        required: false
 
 permissions:
   contents: read
@@ -29,26 +30,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  # Split (singleton-sd/.github#110, #118). build: untrusted, repo scripts run
+  # here; contents: read only, no App token, no id-token, no secrets. publish:
+  # runs no repo code; it checks the staged assets with bash and creates or
+  # updates the GitHub Release with the App token (Key Vault over main-only
+  # OIDC). Run workflow_dispatch from main: the credential is main-only.
+  build:
+    name: build (untrusted)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Require singleton-release GitHub App credentials
-        env:
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${RELEASE_APP_ID}" ]]; then
-            echo "error: vars.RELEASE_APP_ID is not set." >&2
-            echo "Configure the singleton-release GitHub App id. Refusing to fall back to GITHUB_TOKEN." >&2
-            exit 1
-          fi
-          if [[ -z "${RELEASE_APP_PRIVATE_KEY}" ]]; then
-            echo "error: secrets.RELEASE_APP_PRIVATE_KEY is not set." >&2
-            echo "Configure the singleton-release GitHub App private key. Refusing to fall back to GITHUB_TOKEN." >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -112,23 +106,98 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: bash scripts/stage-release-assets.sh
 
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      - name: Collect release assets
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$out"
+          shopt -s nullglob
+          assets=(dist/*.bin dist/*.json)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "error: no dist/*.bin or dist/*.json to attach" >&2
+            exit 1
+          fi
+          cp "${assets[@]}" "$out/"
+          echo "Release assets for $RELEASE_TAG:"
+          printf '  %s\n' "${assets[@]}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: firmware-release-assets
+          path: ${{ runner.temp }}/release-assets/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    # Runs no repo code (no checkout). The only job here with id-token: write.
+    needs: build
+    name: publish (no repo code)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: firmware-release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify release assets
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          # Also on the repo-secret fallback: only main publishes.
+          [[ "${GITHUB_REF}" == refs/heads/main ]] || fail "Publish only from main (ref is ${GITHUB_REF})."
+          [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Tag is not vX.Y.Z: '${RELEASE_TAG}'."
+          dir="${RUNNER_TEMP}/release-assets"
+          [[ -z "$(find "$dir" -mindepth 1 ! -type f)" ]] || fail "Release assets hold a directory, link or special file."
+          count=0
+          while IFS= read -r -d '' path; do
+            name="${path##*/}"
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.(bin|json)$ ]] || fail "Unexpected release asset: ${name}"
+            [[ -s "$path" ]] || fail "Release asset ${name} is empty."
+            count=$((count + 1))
+          done < <(find "$dir" -mindepth 1 -print0)
+          (( count > 0 )) || fail "No release assets."
+          [[ -f "$dir/inkads-manifest.json" ]] || fail "inkads-manifest.json is missing."
+          jq -e . "$dir/inkads-manifest.json" >/dev/null || fail "inkads-manifest.json is not JSON."
+
+      - name: Mint singleton-release App token (Key Vault over OIDC)
         id: app-token
+        # Org-owned shared action on the moving v1 tag, like every .github@v1 caller.
+        uses: singleton-sd/.github/actions/release-app-token@v1 # zizmor: ignore[unpinned-uses]
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
+          azure-client-id: ${{ vars.AZURE_RELEASE_CLIENT_ID }}
+          azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          key-vault-name: ${{ vars.AZURE_RELEASE_KEY_VAULT_NAME }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: singleton-sd
           repositories: ${{ github.event.repository.name }}
-          permission-contents: write
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           if [[ -z "${GH_TOKEN}" ]]; then
             echo "error: singleton-release app token is empty. Refusing to fall back to GITHUB_TOKEN." >&2
             exit 1
           fi
-          bash scripts/publish-github-release.sh
+          cd "${RUNNER_TEMP}/release-assets"
+          assets=(*)
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --verify-tag \
+              --generate-notes \
+              --title "InkAds firmware $RELEASE_TAG"
+          fi

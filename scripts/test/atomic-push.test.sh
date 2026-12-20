@@ -76,10 +76,29 @@ assert_checkout_has_no_token() {
   fi
 }
 
+# A job with id-token: write may hold the App key: it must run no repo code
+# (singleton-sd/.github#118). Checked per job block of each workflow.
+assert_id_token_jobs_run_no_repo_code() {
+  local file="$1"
+  local bad
+  bad="$(awk '
+    /^jobs:/ { injobs = 1; next }
+    injobs && /^  [A-Za-z0-9_-]+:$/ { if (idt && code) print job; job = $1; idt = 0; code = 0; next }
+    /^[^ ]/ { if (idt && code) print job; injobs = 0; job = ""; idt = 0; code = 0; next }
+    job != "" && /id-token: write/ { idt = 1 }
+    job != "" && /(bash|sh|source) \.?\/?scripts\/|node |pnpm|npm |npx |\.\/scripts\/|- uses: \.\/|make |docker run/ { code = 1 }
+    END { if (idt && code) print job }
+  ' "$file")"
+  if [[ -n "$bad" ]]; then
+    echo "assert failed: $(basename "$file") job(s) with id-token: write run repo code: $bad" >&2
+    exit 1
+  fi
+}
+
 release_yml="$(cat "$RELEASE")"
 firmware_yml="$(cat "$FIRMWARE")"
 assert_contains "$release_yml" \
-  'push --no-verify --atomic origin HEAD:main "refs/tags/${NEXT_TAG}"' \
+  'push --no-verify --atomic origin "${RELEASE_SHA}:refs/heads/main" "refs/tags/${NEXT_TAG}"' \
   'release.yml pushes main and the tag atomically without hooks'
 assert_contains "$release_yml" 'git commit --no-verify' \
   'release.yml commits the version bump without hooks'
@@ -98,10 +117,19 @@ if [[ "$release_yml" == *'https://x-access-token:'* ]]; then
   echo 'assert failed: release.yml must not put the App token in the origin URL' >&2
   exit 1
 fi
-assert_contains "$release_yml" 'repositories: ${{ github.event.repository.name }}' \
-  'release.yml scopes the App token to this repository'
-assert_contains "$release_yml" 'permission-contents: write' \
-  'release.yml mints the App token with contents write only'
+for file in "$RELEASE" "$FIRMWARE"; do
+  yml="$(cat "$file")"
+  name="$(basename "$file")"
+  assert_contains "$yml" 'uses: singleton-sd/.github/actions/release-app-token@v1' \
+    "$name mints the App token with the shared release-app-token action"
+  if [[ "$yml" == *'actions/create-github-app-token'* ]]; then
+    echo "assert failed: $name must not mint the App token with create-github-app-token" >&2
+    exit 1
+  fi
+  assert_contains "$yml" 'repositories: ${{ github.event.repository.name }}' \
+    "$name scopes the App token to this repository"
+  assert_id_token_jobs_run_no_repo_code "$file"
+done
 assert_contains "$release_yml" 'persist-credentials: false' \
   'release.yml checkout does not persist credentials'
 if [[ "$release_yml" == *'persist-credentials: true'* ]]; then
@@ -110,22 +138,22 @@ if [[ "$release_yml" == *'persist-credentials: true'* ]]; then
 fi
 assert_checkout_has_no_token "$RELEASE" \
   'release.yml checkout must not receive the App token'
-assert_order "$RELEASE" 'Validate version consistency' 'actions/create-github-app-token' \
-  'release.yml mints the App token after plan, git-cliff, and validate'
-assert_order "$RELEASE" 'actions/create-github-app-token' 'Commit, tag, and push to main' \
+assert_order "$RELEASE" 'Validate version consistency' 'Verify the release bundle' \
+  'release.yml plans, runs git-cliff and validates before the push job'
+assert_order "$RELEASE" 'Verify the release bundle' 'actions/release-app-token@v1' \
+  'release.yml mints the App token only after the bundle is verified'
+assert_order "$RELEASE" 'actions/release-app-token@v1' 'Push the release commit and tag to main' \
   'release.yml mints the App token immediately before push'
 assert_contains "$release_yml" \
   'orhunp/git-cliff:2.13.1@sha256:d49216b61658fc1b10bab6c5f82dfca03b8e37278618fdc3db235d95cf3c33f5' \
   'release.yml pins git-cliff by digest'
-assert_contains "$firmware_yml" 'repositories: ${{ github.event.repository.name }}' \
-  'firmware-release.yml scopes the App token to this repository'
-assert_contains "$firmware_yml" 'permission-contents: write' \
-  'firmware-release.yml mints the App token with contents write only'
 assert_checkout_has_no_token "$FIRMWARE" \
   'firmware-release.yml checkouts must not receive the App token'
-assert_order "$FIRMWARE" 'Compile release firmware' 'actions/create-github-app-token' \
-  'firmware-release.yml mints the App token after tests and compile'
-assert_order "$FIRMWARE" 'actions/create-github-app-token' 'Publish GitHub release' \
+assert_order "$FIRMWARE" 'Compile release firmware' 'Verify release assets' \
+  'firmware-release.yml compiles in the build job before publish'
+assert_order "$FIRMWARE" 'Verify release assets' 'actions/release-app-token@v1' \
+  'firmware-release.yml mints the App token only after the assets are checked'
+assert_order "$FIRMWARE" 'actions/release-app-token@v1' 'Publish GitHub release' \
   'firmware-release.yml mints the App token immediately before publish'
 assert_contains "$firmware_yml" 'Overlay current release scripts' \
   'firmware-release.yml overlays scripts from the workflow revision'
