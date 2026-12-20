@@ -102,14 +102,36 @@ the default-branch ruleset bypass list. It never falls back to
 --version X.Y.Z` is an optional override that defaults to `version.json`.
 GitHub Releases also get generated notes.
 
-Required GitHub App configuration:
+Each workflow is split so the App key never shares a job with repo code
+(singleton-sd/.github#110, #118):
+
+- `release.yml` job `plan` (read-only, no secrets, no `id-token`) runs
+  `release_plan.sh`, git-cliff and `check-firmware-version.mjs`, makes the
+  release commit and annotated tag locally and uploads them as a git bundle.
+  Job `push` runs no repo code: it checks the bundle with bash, git and jq
+  (one `chore(release): vX.Y.Z [skip ci]` commit by `singleton-release[bot]`
+  on the planned commit, only the three release files, version lines only,
+  changelog lines only added, an annotated tag one semver step above the last
+  one), then mints the token and pushes main and the tag in one atomic push.
+  `scripts/test/release-bundle.test.sh` runs that check against good and bad
+  bundles.
+- `firmware-release.yml` job `build` (read-only) runs the tests, compiles and
+  stages the assets. Job `publish` runs no repo code: it checks the asset
+  names, mints the token and creates or updates the GitHub Release with `gh`.
+
+The `push` and `publish` jobs mint the token with
+`singleton-sd/.github/actions/release-app-token@v1`, scoped to this
+repository with `contents: write`. It reads the App key from Azure Key Vault
+over GitHub OIDC, which only `main` can use, with these repository variables:
 
 - `vars.RELEASE_APP_ID`
-- `secrets.RELEASE_APP_PRIVATE_KEY`
+- `vars.AZURE_RELEASE_CLIENT_ID`, `vars.AZURE_TENANT_ID`,
+  `vars.AZURE_SUBSCRIPTION_ID`, `vars.AZURE_RELEASE_KEY_VAULT_NAME`
 
-The App token is minted with `permission-contents: write` only, scoped to
-this repository, and only immediately before the push (or `gh release`).
-Checkout, `release_plan.sh`, git-cliff, tests, and compile run without it.
+`secrets.RELEASE_APP_PRIVATE_KEY` is only a transition fallback, used when
+all four Azure variables above are empty (org-level ones count). If only
+some are set, the token step fails instead of falling back. Run a republish from
+Actions → Firmware release on `main`: other refs cannot read the key.
 Checkout uses `persist-credentials: false`. The push passes
 `Basic base64(x-access-token:TOKEN)` via a command-local `http.extraheader`
 so the token is never written into the origin URL.
